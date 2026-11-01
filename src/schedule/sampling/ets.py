@@ -65,7 +65,7 @@ class ETSSamplingSchedule(SamplingSchedule):
 
     def _estimate_rescaled_entropy(self) -> tuple[torch.Tensor, torch.Tensor]:
         t_grid = torch.linspace(
-            self.t_min, self.max_t, self.config.n_grid_steps + 1, device=self.config.device
+            self.config.t_min, self.max_t, self.config.n_grid_steps + 1, device=self.config.device
         )
         R = torch.zeros(self.config.n_grid_steps + 1, device=self.config.device)
 
