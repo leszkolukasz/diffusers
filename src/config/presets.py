@@ -1,4 +1,3 @@
-import os
 from collections.abc import Callable
 
 from torchvision import datasets
@@ -13,7 +12,7 @@ from src.config import (
     ScheduleType,
     SolverType,
 )
-from src.dataset import AYSToyDataset, PatternDataset
+from src.dataset import AYSToyDataset, ImageNet64Dataset, PatternDataset
 from src.equation import (
     Equation,
     GeneralizedDifferential,
@@ -102,17 +101,53 @@ PATTERN_DATASET_KWARGS = {
 
 # Image sizes should be divisible by 8.
 DATASET_CONFIGS: dict[DatasetType, DatasetConfig] = {
-    DatasetType.mnist: DatasetConfig(datasets.MNIST, 1, 32),
+    DatasetType.mnist: DatasetConfig(
+        datasets.MNIST, 1, 32, horizontal_flip=True
+    ),  # horizontal_flip is for backward compatibility
     DatasetType.fashion: DatasetConfig(datasets.FashionMNIST, 1, 32),
-    DatasetType.cifar10: DatasetConfig(datasets.CIFAR10, 3, 32),
+    DatasetType.cifar10: DatasetConfig(datasets.CIFAR10, 3, 32, horizontal_flip=True),
     DatasetType.cifar10_test: DatasetConfig(
-        datasets.CIFAR10, 3, 32, kwargs={"train": False}
+        datasets.CIFAR10, 3, 32, kwargs={"train": False}, horizontal_flip=True
     ),
-    DatasetType.imagenet64: DatasetConfig(
-        datasets.ImageFolder,
+    DatasetType.imagenet64_val: DatasetConfig(
+        ImageNet64Dataset,
         3,
         64,
-        path=os.environ.get("IMAGENET64_PATH", "data/imagenet64_val"),
+        path="data/imagenet64_val",
+    ),
+    DatasetType.imagenet64_train: DatasetConfig(
+        ImageNet64Dataset,
+        3,
+        64,
+        path="data/imagenet64_train",
+    ),
+    DatasetType.imagenet64_train_subset: DatasetConfig(
+        ImageNet64Dataset,
+        3,
+        64,
+        path="data/imagenet64_train",
+        kwargs={"samples_per_class": 50},
+    ),
+    DatasetType.imagenet64_val_5k: DatasetConfig(
+        ImageNet64Dataset,
+        3,
+        64,
+        path="data/imagenet64_val",
+        kwargs={"samples_per_class": 5},
+    ),
+    DatasetType.imagenet64_val_1k: DatasetConfig(
+        ImageNet64Dataset,
+        3,
+        64,
+        path="data/imagenet64_val",
+        kwargs={"samples_per_class": 1},
+    ),
+    DatasetType.imagenet64_val_100: DatasetConfig(
+        ImageNet64Dataset,
+        3,
+        64,
+        path="data/imagenet64_val",
+        kwargs={"num_classes": 100, "samples_per_class": 1},
     ),
     DatasetType.celeb: DatasetConfig(datasets.CelebA, 3, 256, path="data/celebA"),
     DatasetType.flowers: DatasetConfig(datasets.Flowers102, 3, 64),

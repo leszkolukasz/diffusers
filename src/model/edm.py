@@ -237,9 +237,12 @@ def _download_edm2_checkpoint(url: str, expected_size: int) -> Path:
 def _extract_edm2_unet_state(checkpoint_path: Path) -> dict[str, Any]:
     state_path = checkpoint_path.with_suffix(".unet.pth")
     if state_path.exists():
-        return torch.load(state_path, map_location="cpu", weights_only=True)[
-            "state_dict"
-        ]
+        cached = torch.load(state_path, map_location="cpu", weights_only=False)
+        if isinstance(cached, dict) and "unet" in cached:
+            return cached
+        if isinstance(cached, dict) and "state_dict" in cached:
+            return {"unet": cached["state_dict"]}
+        return {"unet": cached}
 
     logger.info(f"Extracting UNet weights from EDM2 checkpoint: {checkpoint_path}")
     with _edm2_pickle_modules(), checkpoint_path.open("rb") as file:
@@ -293,7 +296,7 @@ class PredictorEDM2Pretrained(PredictorEDM2):
             self.class_idx = class_idx
         else:
             self.class_idx = None
-        self._random_class_labels: torch.Tensor | None = None
+        self._class_labels: torch.Tensor | None = None
 
         super().__init__(
             n_channels=n_channels,
@@ -337,6 +340,10 @@ class PredictorEDM2Pretrained(PredictorEDM2):
             **preset["unet"],
         )
 
+    def set_class_labels(self, labels: torch.Tensor | None) -> None:
+        """Set per-sample labels; ``None`` clears them."""
+        self._class_labels = labels
+
     def set_random_class_labels(self, batch_size: int, device=None) -> None:
         if self.label_dim == 0:
             return
@@ -349,20 +356,22 @@ class PredictorEDM2Pretrained(PredictorEDM2):
             self.label_dim, (batch_size,), device=device, dtype=torch.long
         )
         labels[torch.arange(batch_size, device=device), indices] = 1
-        self._random_class_labels = labels
+        self.set_class_labels(labels)
 
     def _predict(self, x: torch.Tensor, timestep: torch.Tensor) -> torch.Tensor:
         if self.label_dim == 0:
             labels = None
+        elif self._class_labels is not None:
+            if self._class_labels.shape[0] < x.shape[0]:
+                raise ValueError(
+                    "Class labels have fewer rows than the input batch: "
+                    f"{self._class_labels.shape[0]} < {x.shape[0]}."
+                )
+            labels = self._class_labels[: x.shape[0]].to(device=x.device, dtype=x.dtype)
         elif self.class_idx == "random":
-            if (
-                self._random_class_labels is None
-                or self._random_class_labels.shape[0] < x.shape[0]
-            ):
-                self.set_random_class_labels(x.shape[0], device=x.device)
-            labels = self._random_class_labels[: x.shape[0]].to(
-                device=x.device, dtype=x.dtype
-            )
+            self.set_random_class_labels(x.shape[0], device=x.device)
+            assert self._class_labels is not None
+            labels = self._class_labels[: x.shape[0]].to(device=x.device, dtype=x.dtype)
         else:
             labels = torch.zeros(
                 (x.shape[0], self.label_dim), device=x.device, dtype=x.dtype

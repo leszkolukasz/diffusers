@@ -7,6 +7,7 @@ import torch
 import typer
 from loguru import logger
 
+from src.cli.generate import load_pretrained_edm2
 from src.common import safe_filename_part
 from src.config import (
     DatasetType,
@@ -26,11 +27,13 @@ from src.model import (
     VAE,
     AnalyticalGaussianPredictor,
     Predictor,
+    PredictorEDM2Pretrained,
     PredictorHuggingface,
     PredictorMetadata,
     dataset_from_metadata,
     schedule_from_metadata,
 )
+from src.model.presets import ModelSize
 from src.schedule import ScheduleGroup
 from src.schedule.sampling import (
     EDMSamplingSchedule,
@@ -44,6 +47,7 @@ from src.schedule.sampling.ays import (
     AYSConfig,
     AYSSamplingSchedule,
     CandidateSpacing,
+    LabelMode,
 )
 from src.timestep import Timestep, TimestepConfig
 
@@ -114,6 +118,24 @@ def tune(
         None,
         "--model-id",
         help="HuggingFace repository ID. If given, a HuggingFace model is loaded.",
+    ),
+    pretrained: bool = typer.Option(
+        False,
+        "--pretrained",
+        help="Load an official NVIDIA EDM2 checkpoint directly.",
+    ),
+    pretrained_preset: str = typer.Option(
+        ModelSize.PRETRAINED_XS_IMG64.value,
+        "--pretrained-preset",
+        help="Official EDM2 preset to use with --pretrained.",
+    ),
+    labels: LabelMode = typer.Option(
+        LabelMode.zero,
+        "--labels",
+        help=(
+            "Class conditioning during AYS: zero (all-zero label vector), "
+            "dataset (true labels from the dataloader), or random."
+        ),
     ),
     ideal_gaussian: bool = typer.Option(
         False,
@@ -206,14 +228,25 @@ def tune(
     logger.info(f"Equation: {equation_name.value}")
     logger.info(f"Initial Sampling Schedule: {initial_sampling_schedule.value}")
     logger.info(f"Number of output steps: {n_steps}")
+    logger.info(f"Class labels: {labels.value}")
 
-    if ideal_gaussian and (model_path or model_id):
+    sources = int(bool(model_path)) + int(bool(model_id)) + int(pretrained)
+
+    if ideal_gaussian and sources > 0:
         logger.error(
-            "--ideal-gaussian cannot be combined with --model-path/--model-id."
+            "--ideal-gaussian cannot be combined with "
+            "--model-path/--model-id/--pretrained."
         )
         raise typer.Exit(code=1)
-    if not ideal_gaussian and not (model_path or model_id):
-        logger.error("Provide --model-path, --model-id, or --ideal-gaussian.")
+    if not ideal_gaussian and sources == 0:
+        logger.error(
+            "Provide --model-path, --model-id, --pretrained, or --ideal-gaussian."
+        )
+        raise typer.Exit(code=1)
+    if sources > 1:
+        logger.error(
+            "Use only one model source: --model-path, --model-id, or --pretrained."
+        )
         raise typer.Exit(code=1)
 
     if ideal_gaussian:
@@ -229,15 +262,28 @@ def tune(
             img_height=shape_config.img_size,
         )
         logger.info(f"Using analytical Gaussian denoiser (c={c:g}).")
+    elif pretrained:
+        logger.info(f"Loading pretrained EDM2 preset: {pretrained_preset}")
+        model = load_pretrained_edm2(pretrained_preset).cuda()
     elif model_id:
         logger.info(f"Loading HuggingFace model: {model_id}")
         model = PredictorHuggingface(model_id=model_id).cuda()
     else:
         if not model_path:
-            logger.error("You must provide either '--model-path' or '--model-id'.")
+            logger.error(
+                "You must provide '--model-path', '--model-id', or '--pretrained'."
+            )
             raise typer.Exit(code=1)
         logger.info(f"Loading local model from: {model_path}")
         model = Predictor.load_from_file(model_path).cuda()
+
+    if labels in (LabelMode.dataset, LabelMode.random) and not isinstance(
+        model, PredictorEDM2Pretrained
+    ):
+        logger.error(
+            f"--labels {labels.value} requires a class-conditional EDM2 model."
+        )
+        raise typer.Exit(code=1)
 
     metadata_schedule = schedule_from_metadata(model.metadata)
     if schedule is None:
@@ -248,6 +294,12 @@ def tune(
     if ideal_gaussian and schedule != ScheduleType.edm:
         logger.error("--ideal-gaussian assumes the EDM schedule (s(t)=1, sigma(t)=t).")
         raise typer.Exit(code=1)
+
+    if pretrained and schedule != ScheduleType.edm:
+        logger.warning(
+            "Official EDM2 checkpoints were trained with the EDM schedule; "
+            f"using --schedule {schedule.value} may give unexpected results."
+        )
 
     logger.info(f"Signal/Noise Schedule: {schedule.value}")
 
@@ -397,6 +449,7 @@ def tune(
         importance_sampling=importance_sampling,
         inverse_transform_sampling_grid_size=its_grid_size,
         candidate_spacing=candidate_spacing,
+        label_mode=labels,
         save_file=save_file_path,
     )
 
@@ -410,6 +463,7 @@ def tune(
         dataloader=get_dataloader(
             batch_size=batch_size,
             dataset_config=dataset_config,
+            shuffle=True,
             num_workers=n_workers,
         ),
         config=ays_config,

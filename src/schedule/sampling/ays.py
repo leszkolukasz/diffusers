@@ -13,7 +13,12 @@ from tqdm import tqdm
 from src.common import get_device
 from src.config import EquationType
 from src.diffusion import diffuse, diffuse_from
-from src.model import VAE, PredictionTarget, Predictor
+from src.model import (
+    VAE,
+    PredictionTarget,
+    Predictor,
+    PredictorEDM2Pretrained,
+)
 from src.schedule import ScheduleGroup
 from src.schedule.sampling import SamplingSchedule
 from src.timestep import Timestep, TimestepConfig
@@ -34,6 +39,12 @@ class CandidateSpacing(str, Enum):
     log = "log"
 
 
+class LabelMode(str, Enum):
+    zero = "zero"
+    dataset = "dataset"
+    random = "random"
+
+
 @dataclass
 class AYSConfig:
     max_iter: int = 128
@@ -41,10 +52,11 @@ class AYSConfig:
     device: torch.device = field(default_factory=get_device)
     n_candidates: int = 11
     n_monte_carlo_iter: int = 1024
-    save_interval_iter: int = 10
+    save_interval_iter: int = 1
     importance_sampling: bool = True
     inverse_transform_sampling_grid_size: int = 4096
     candidate_spacing: CandidateSpacing = CandidateSpacing.linear
+    label_mode: LabelMode = LabelMode.zero
     save_file: str = "generated/ays_timesteps.pth"
 
 
@@ -375,6 +387,40 @@ class AYSSamplingSchedule(SamplingSchedule):
 
         return candidates.sort().values
 
+    def _apply_class_labels(self, labels: torch.Tensor, device: torch.device) -> None:
+        if not isinstance(self.model, PredictorEDM2Pretrained):
+            return
+        if self.model.label_dim == 0:
+            return
+
+        if self.config.label_mode == LabelMode.random:
+            self.model.set_random_class_labels(labels.size(0), device=device)
+            return
+
+        if self.config.label_mode == LabelMode.zero:
+            class_labels = torch.zeros(
+                (labels.size(0), self.model.label_dim),
+                device=device,
+                dtype=torch.float32,
+            )
+        else:
+            indices = labels.to(device=device, dtype=torch.long)
+            if indices.numel() and (
+                indices.min().item() < 0 or indices.max().item() >= self.model.label_dim
+            ):
+                raise ValueError(
+                    f"Dataset labels must be in [0, {self.model.label_dim}), "
+                    f"got [{indices.min().item()}, {indices.max().item()}]."
+                )
+            class_labels = torch.zeros(
+                (indices.size(0), self.model.label_dim),
+                device=device,
+                dtype=torch.float32,
+            )
+            class_labels[torch.arange(indices.size(0), device=device), indices] = 1
+
+        self.model.set_class_labels(class_labels)
+
     @torch.no_grad()
     def _estimate_klub(self, t_start: float, t_end: float) -> float:
         klub_sum = 0.0
@@ -388,8 +434,9 @@ class AYSSamplingSchedule(SamplingSchedule):
                 f"Gap between t_start={t_start:.6f} and t_end={t_end:.6f} is too small and may lead to numerical instability."
             )
 
-        for X in self._get_data_samples():
+        for X, labels in self._get_data_samples():
             batch_size = X.size(0)
+            self._apply_class_labels(labels, X.device)
             if self.config.importance_sampling:
                 t_samples, norm_const = self._importance_sample(
                     batch_size, t_start, t_end
@@ -517,12 +564,16 @@ class AYSSamplingSchedule(SamplingSchedule):
 
         return (d_sigma_edm_t / (sigma_edm_t**3)) * diff_inv
 
-    def _get_data_samples(self) -> Generator[torch.Tensor, None, None]:
+    def _get_data_samples(
+        self,
+    ) -> Generator[tuple[torch.Tensor, torch.Tensor], None, None]:
         count = 0
         while count < self.config.n_monte_carlo_iter:
-            for _, (X, _) in enumerate(self.dataloader):
+            for _, (X, labels) in enumerate(self.dataloader):
                 X = X.to(self.config.device)
-                yield self.vae.encode(X.half()).float() if self.vae is not None else X
+                if self.vae is not None:
+                    X = self.vae.encode(X.half()).float()
+                yield X, labels
                 count += X.size(0)
                 if count >= self.config.n_monte_carlo_iter:
                     break

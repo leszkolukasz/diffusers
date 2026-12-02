@@ -1,7 +1,10 @@
+import json
 import os
+import random
+from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -80,10 +83,17 @@ def get_dataloader(
         dataset = dataset_config.dataset_class(
             **dataset_kwargs,
         )
-    else:
+    elif dataset_config.dataset_class is datasets.ImageFolder:
         dataset = datasets.ImageFolder(
             root=dataset_config.path,
             transform=transform,
+        )
+    else:
+        dataset_class = cast(Any, dataset_config.dataset_class)
+        dataset = dataset_class(
+            root=dataset_config.path,
+            transform=transform,
+            **dataset_kwargs,
         )
 
     if is_distributed() and get_rank() == 0:
@@ -105,6 +115,90 @@ def get_dataloader(
     )
 
     return loader
+
+
+class ImageNet64Dataset(Dataset):
+    """ImageNet64 stored as shards with labels in ``dataset.json``.
+
+    Unlike ``torchvision.datasets.ImageFolder``, this treats the shard
+    directories as storage, not as classes, and can build deterministic
+    class-balanced subsets for AYS.
+    """
+
+    def __init__(
+        self,
+        root: str | Path,
+        *,
+        transform: Callable[..., Any] | None = None,
+        samples_per_class: int | None = None,
+        num_classes: int | None = None,
+        classes: list[int] | None = None,
+        seed: int = 42,
+    ):
+        super().__init__()
+        self.root = Path(root)
+        self.transform = transform
+
+        labels_path = self.root / "dataset.json"
+        if not labels_path.exists():
+            raise FileNotFoundError(f"ImageNet64 labels not found: {labels_path}")
+
+        with labels_path.open() as file:
+            entries = json.load(file)["labels"]
+
+        by_label: dict[int, list[str]] = {}
+        for relative_path, label in entries:
+            by_label.setdefault(int(label), []).append(str(relative_path))
+
+        available_labels = sorted(by_label)
+        rng = random.Random(seed)
+
+        if classes is not None:
+            selected_labels = sorted({int(label) for label in classes})
+        elif num_classes is not None:
+            if not 1 <= num_classes <= len(available_labels):
+                raise ValueError(
+                    f"num_classes must be in [1, {len(available_labels)}], "
+                    f"got {num_classes}."
+                )
+            selected_labels = sorted(rng.sample(available_labels, num_classes))
+        else:
+            selected_labels = available_labels
+
+        if samples_per_class is not None and samples_per_class < 1:
+            raise ValueError(
+                f"samples_per_class must be at least 1, got {samples_per_class}."
+            )
+
+        samples: list[tuple[Path, int]] = []
+        for label in selected_labels:
+            paths = by_label[label]
+            if samples_per_class is None:
+                selected_paths = paths
+            else:
+                if samples_per_class > len(paths):
+                    raise ValueError(
+                        f"Class {label} has only {len(paths)} images, "
+                        f"cannot sample {samples_per_class}."
+                    )
+                selected_paths = rng.sample(paths, samples_per_class)
+
+            samples.extend(
+                (self.root / relative_path, label) for relative_path in selected_paths
+            )
+
+        self.samples = samples
+        self.targets = [label for _, label in samples]
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, index):
+        path, label = self.samples[index]
+        image = Image.open(path).convert("RGB")
+        if self.transform is not None:
+            image = self.transform(image)
+        return image, label
 
 
 class AYSToyDataset(Dataset):
