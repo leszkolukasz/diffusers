@@ -265,11 +265,6 @@ def generate(
     parsed_class_idx = parse_class_idx(class_idx)
 
     sources = int(bool(model_path)) + int(bool(model_id)) + int(pretrained)
-    if sources > 1:
-        logger.error(
-            "Use only one model source: '--model-path', '--model-id', or '--pretrained'."
-        )
-        raise typer.Exit(code=1)
     if sources == 0:
         logger.error(
             "You must provide '--model-path', '--model-id', or '--pretrained'."
@@ -314,10 +309,10 @@ def generate(
 
     logger.info(f"Signal/Noise Schedule: {schedule.value}")
 
-    if solver_name == SolverType.stochastic_ddim and schedule != ScheduleType.edm:
-        logger.error("Stochastic DDIM requires the EDM schedule.")
-        raise typer.Exit(code=1)
-    else:
+    if solver_name == SolverType.stochastic_ddim:
+        if schedule != ScheduleType.edm:
+            logger.error("Stochastic DDIM requires the EDM schedule.")
+            raise typer.Exit(code=1)
         logger.info("Stochastic-DDIM solver ignores the passed equation")
 
     output_path = output_dir or f"generated/{solver_name.value}_{schedule.value}"
@@ -406,7 +401,9 @@ def generate(
             ).cuda()
             logger.info(f"Sampling max t: {scheduler.max_t}")
         case SamplingScheduleType.quadratic:
-            scheduler = QuadraticSamplingSchedule(T=solver_T, **sampling_schedule_kwargs)
+            scheduler = QuadraticSamplingSchedule(
+                T=solver_T, **sampling_schedule_kwargs
+            )
             generator_kwargs["timesteps"] = scheduler.get_timesteps(
                 n_steps=n_steps
             ).cuda()
